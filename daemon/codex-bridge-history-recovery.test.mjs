@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { HistoryRecovery,hasNewerLiveInput,historyRequestArgs,verifiedRecoveryHeartbeat } from './codex-bridge-history-recovery.mjs';
+import { HistoryRecovery,createRecoveryHeartbeatReader,hasNewerLiveInput,historyRequestArgs,verifiedRecoveryHeartbeat } from './codex-bridge-history-recovery.mjs';
 
 const BASE=1700000000000;
 const binding={bot:'test',profile:'fixture',chat_id:'oc_fixture',allowed_sender_id:'ou_fixture',codex_thread_id:'thread-fixture'};
@@ -59,6 +59,34 @@ test('a newer live instruction prevents replay of an older missed command',async
   await recovery.tick();
   assert.deepEqual(recovered.map(event=>event.message_id),['om_later']);
   assert.equal(recovery.stats().history_recovery_audit_only_count,1);
+});
+
+test('a verified new generation starts recovery without waiting for the next watchdog snapshot',async()=>{
+  let at=BASE+30000, probes=0, pid=123;
+  const pulse={schema:1,pid,profile:binding.profile,started_at_ms:BASE-100000,
+    state:'connected',generation:2,connected_at_ms:BASE+10000,last_pong_at_ms:BASE+12000,
+    updated_at_ms:BASE+12000,recovering_since_ms:0,pending_ping_since_ms:0,ping_interval_ms:15000,pong_count:1};
+  let after;
+  const read=createRecoveryHeartbeatReader({binding,now:()=>at,readPid:()=>pid,readPulse:()=>({...pulse}),
+    readSupervisor:()=>({checked_at:new Date(at-1000).toISOString(),socket_identities:{test:{pid,
+      generation:1,started_at_ms:pulse.started_at_ms}}}),
+    probe:async()=>{
+      probes++;
+      const row={bot:binding.bot,daemon_healthy:true,socket_verified:true,daemon_pid:pid,
+        profile:binding.profile,socket_generation:pulse.generation,subscriber_started_at_ms:pulse.started_at_ms};
+      after?.();
+      return {bots:[row]};
+    }});
+  assert.equal((await read()).generation,2);
+  assert.equal((await read()).generation,2);
+  assert.equal(probes,1);
+  pulse.generation=3;
+  assert.equal(await read(),null);
+  assert.equal(probes,1);
+  at+=11000;
+  after=()=>{pid=124;};
+  assert.equal(await read(),null);
+  assert.equal(probes,2);
 });
 
 test('cold start anchors without reading history and a verified reconnect audits once with bounded pagination',async t=>{

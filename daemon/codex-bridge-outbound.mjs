@@ -28,17 +28,26 @@ export function makeCard(text, final = false) {
 // One serialized output lane per bot. Full snapshots coalesce; latest state is
 // durable before network I/O. The final flush cannot be overwritten by old progress.
 export class DurableOutbound {
-  constructor(root, binding, request, { now = Date.now, minIntervalMs = 10000, presentationEnabled = false, onCardMessage, sendMessage, resolveMessageLink } = {}) {
+  constructor(root, binding, request, { now = Date.now, minIntervalMs = 10000, presentationEnabled = false,
+    onCardMessage, sendMessage, resolveMessageLink, onCardPending, reconcileIntervalMs = 60000 } = {}) {
     this.root = path.join(root, binding.bot); this.binding = binding; this.request = request;
     this.now = now; this.minIntervalMs = minIntervalMs; this.tail = Promise.resolve();
     this.presentationEnabled = presentationEnabled; this.onCardMessage = onCardMessage;
     this.sendMessage=sendMessage;
     this.resolveMessageLink=resolveMessageLink;
+    this.onCardPending=onCardPending;
+    this.reconcileIntervalMs=reconcileIntervalMs;
+    this.cardIndex=new Map();
+    this.pendingCards=new Set();
+    this.retiredCards=new Set();
     this.scope=digest(JSON.stringify(bindingSnapshot(binding)));
     fs.mkdirSync(this.root, { recursive: true });
   }
   file(kind, key) { return path.join(this.root, `${kind}-${digest(key)}.json`); }
-  read(file, fallback) { return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback; }
+  read(file, fallback) {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch(error){if(error.code==='ENOENT')return fallback;throw error;}
+  }
   serial(fn) { const p = this.tail.then(fn); this.tail = p.catch(() => {}); return p; }
   cardPaths() {
     return fs.readdirSync(this.root).filter(name => /^card-[a-f0-9]{64}\.json$/.test(name))
@@ -46,6 +55,39 @@ export class DurableOutbound {
   }
   cardRecords() { return this.cardPaths().map(file => this.read(file)); }
   inScope(card) { return card?.route?.scope === this.scope && card.route.chatId === this.binding.chat_id; }
+  indexCard(file, state) {
+    this.pendingCards.delete(file);
+    this.retiredCards.delete(file);
+    if(!state){this.cardIndex.delete(file);return;}
+    const {key,revision,sentRevision,messageId,deliveryUncertain,final,supersededBy,successorLink,blocked}=state;
+    this.cardIndex.set(file,{key,revision,sentRevision,messageId,final,supersededBy,successorLink,
+      inScope:this.inScope(state)});
+    const retiring=Boolean(supersededBy && (messageId || deliveryUncertain));
+    if(supersededBy && messageId)this.retiredCards.add(file);
+    if(!blocked && sentRevision!==revision && (!final || (retiring && !successorLink?.url)))
+      this.pendingCards.add(file);
+  }
+  readCard(file,fallback) {
+    const current=this.read(file);
+    this.indexCard(file,current);
+    return current??fallback;
+  }
+  writeCard(file,state) {
+    atomicWriteJson(file,state);
+    this.indexCard(file,state);
+  }
+  refreshCardIndex() {
+    // Loop ticks use active paths, while periodic reconciliation rediscovers
+    // state written outside this instance and drops files that went away.
+    if(this.now()<(this.nextCardReconcile??-Infinity))return;
+    const files=new Set(this.cardPaths());
+    for(const file of this.cardIndex.keys())if(!files.has(file))this.indexCard(file);
+    for(const file of files)this.readCard(file);
+    this.nextCardReconcile=this.now()+this.reconcileIntervalMs;
+  }
+  wakePendingCard() {
+    try {this.onCardPending?.();} catch { /* The periodic drain is still authoritative. */ }
+  }
   async text(text, key, route) {
     return this.serial(async () => {
       const file = this.file('text', key);
@@ -62,7 +104,7 @@ export class DurableOutbound {
   }
   progress(text, key, route, metadata = {}) {
     const file = this.file('card', key);
-    const s = this.read(file, { key, revision: 0, ...(route?{route}:{}) });
+    const s = this.readCard(file, { key, revision: 0, ...(route?{route}:{}) });
     if (s.final) return;
     const positioned=Number.isSafeInteger(metadata.position) && metadata.position>=0;
     if(positioned && metadata.position<=(s.progressPosition??-1))return;
@@ -88,7 +130,7 @@ export class DurableOutbound {
         }
       }
     }
-    s.revision++; atomicWriteJson(file, s);
+    s.revision++; this.writeCard(file, s);this.wakePendingCard();
   }
   handoffProgress(text,key,route,metadata) {
     return this.serial(()=>{
@@ -97,27 +139,32 @@ export class DurableOutbound {
     });
   }
   supersede(key, successor) {
-    const file=this.file('card',key), state=this.read(file);
+    const file=this.file('card',key), state=this.readCard(file);
     if(!state || state.final || state.supersededBy)return;
     state.supersededBy=successor;
     state.final=true;
     state.text='后续进度和结果请看本次任务的最新卡片。';
     state.presentation={status:'superseded',interactions:[]};
     state.revision++;
-    atomicWriteJson(file,state);
+    this.writeCard(file,state);this.wakePendingCard();
   }
-  async flushCards({retiredOnly=false}={}) {
-    const cards=this.cardPaths();
-    const retiring=cards.filter(file=>this.read(file).supersededBy);
-    for (const file of retiredOnly?retiring:[...new Set([...retiring,...cards])]) {
+  async flushCards({retiredOnly=false,retiredKeys}={}) {
+    this.refreshCardIndex();
+    const cards=[...this.pendingCards];
+    const retiring=cards.filter(file=>this.cardIndex.get(file).supersededBy);
+    const priority=retiredKeys ? retiring.filter(file=>retiredKeys.has(this.cardIndex.get(file).key)) : retiring;
+    for (const file of retiredOnly?priority:[...new Set([...retiring,...cards])]) {
       await this.serial(async () => {
-        const s=this.read(file);
+        const s=this.readCard(file);
+        if(!s)return;
         const retiring=Boolean(s.supersededBy && (s.messageId || s.deliveryUncertain));
         if (retiring && s.successorLink?.url) return; // The optional link patch has its own retry lane.
         if ((s.final && !retiring) || s.blocked || s.sentRevision === s.revision || (s.retryAt ?? 0) > this.now()
             || (!retiring && s.lastSentAt && this.now() - s.lastSentAt < this.minIntervalMs)) return;
-        if(!retiring && !s.messageId && cards.some(other=>{
-          const old=this.read(other);
+        if(!retiring && !s.messageId && [...this.pendingCards].some(other=>{
+          if(this.cardIndex.get(other)?.supersededBy!==s.key)return false;
+          const old=this.readCard(other);
+          if(!old)return false;
           return old.supersededBy===s.key && (old.messageId || old.deliveryUncertain) && !old.blocked && old.sentRevision!==old.revision;
         }))return;
         try { await this.updateCard(file, s, retiring); }
@@ -125,33 +172,38 @@ export class DurableOutbound {
           // Merge failures with progress that may have arrived during network I/O.
           const latest = this.read(file); recordFailure(latest, error, this.now());
           if(error.deliveryUncertain)latest.deliveryUncertain=true;
-          atomicWriteJson(file, latest);
+          this.writeCard(file, latest);
         }
       });
     }
   }
   async flushSuccessorLinks() {
     if (!this.resolveMessageLink) return;
-    const records = this.cardPaths().map(file => ({ file, card: this.read(file) }));
-    const inScope = new Map(records.filter(({ card }) => this.inScope(card)).map(({ card }) => [card.key, card]));
+    this.refreshCardIndex();
     const currentSuccessor = key => {
       const visited = new Set();
-      let card = inScope.get(key);
-      while (card?.supersededBy) {
+      while(key){
+        const card=this.cardIndex.get(this.file('card',key));
+        if(!card?.inScope || card.key!==key)return;
+        if(!card.supersededBy)return card;
         if (visited.has(card.key) || visited.size >= 32) return;
         visited.add(card.key);
-        card = inScope.get(card.supersededBy);
+        key=card.supersededBy;
       }
-      return card;
     };
     let attempted = 0;
-    for (const { file, card } of records) {
-      if (!this.inScope(card) || !card.final || !card.supersededBy || !card.messageId
+    for (const file of [...this.retiredCards]) {
+      const card=this.cardIndex.get(file);
+      if (!card?.inScope || !card.final || !card.supersededBy || !card.messageId
           || !card.sentRevision || (card.revision !== card.sentRevision && !card.successorLink?.url)) continue;
-      const next = currentSuccessor(card.supersededBy);
+      const target = currentSuccessor(card.supersededBy);
+      if(!target?.messageId || !target.sentRevision || target.messageId===card.messageId ||
+          card.successorLink?.messageId===target.messageId && card.successorLink.done)continue;
+      const prior = card.successorLink?.messageId === target.messageId ? card.successorLink : { messageId: target.messageId };
+      if ((prior.retryAt ?? 0) > this.now()) continue;
+      const next=this.readCard(this.file('card',target.key));
+      if (!this.inScope(next) || next.supersededBy || next.messageId!==target.messageId) continue;
       if (!next?.messageId || !next.sentRevision || next.messageId === card.messageId || !/^om_[A-Za-z0-9_-]+$/.test(next.messageId)) continue;
-      const prior = card.successorLink?.messageId === next.messageId ? card.successorLink : { messageId: next.messageId };
-      if (prior.done || (prior.retryAt ?? 0) > this.now()) continue;
       if (++attempted > 3) break;
       let link = prior.url;
       let lookupError;
@@ -160,20 +212,21 @@ export class DurableOutbound {
         catch (error) { lookupError = error; }
       }
       await this.serial(async () => {
-        const state = this.read(file);
+        const state = this.readCard(file);
         if (!this.inScope(state) || state.messageId !== card.messageId || state.supersededBy !== card.supersededBy
             || state.revision !== card.revision || JSON.stringify(state.successorLink) !== JSON.stringify(card.successorLink)) return;
+        if(currentSuccessor(state.supersededBy)?.messageId!==next.messageId)return;
         const failure = error => {
           recordFailure(prior, error, this.now());
           if (prior.blocked || prior.attempts >= 4) prior.done = true;
           const current = this.read(file);
           current.successorLink = prior;
-          atomicWriteJson(file, current);
+          this.writeCard(file, current);
         };
         if (lookupError) { failure(lookupError); return; }
         if (!link) {
           state.successorLink = { ...prior, done: true }; // CLI may not have a jump link for this message.
-          atomicWriteJson(file, state);
+          this.writeCard(file, state);
           return;
         }
         if (state.successorLink?.url !== link) {
@@ -184,17 +237,21 @@ export class DurableOutbound {
             type: 'default', size: 'small', behaviors: [{ type: 'open_url', default_url: link }],
           }] };
           state.revision++;
-          atomicWriteJson(file, state);
+          this.writeCard(file, state);
         }
         try { await this.updateCard(file, state, true); }
         catch (error) { failure(error); return; }
         const updated = this.read(file);
         updated.successorLink = { messageId: next.messageId, url: link, done: true };
-        atomicWriteJson(file, updated);
+        this.writeCard(file, updated);
       });
     }
   }
   async updateCard(file, s, final) {
+    try {return await this.deliverCard(file,s,final);}
+    finally {this.readCard(file);}
+  }
+  async deliverCard(file, s, final) {
     if(this.binding.cardkit_enabled!==false && !s.cardkitDisabled){
       try {
         const result=await updateStreamCard({file,s,final,binding:this.binding,request:this.request,now:this.now,onMessage:this.onCardMessage,sendMessage:this.sendMessage});
@@ -249,7 +306,7 @@ export class DurableOutbound {
       for(const key of keys)await this.serial(async()=>{
         const file=this.file('card',key),s=this.read(file);if(!s || s.finalDelivered)return;
         s.final=true;s.text='本轮包含不同话题，合并答复见主聊天。';s.presentation={status:'complete'};s.revision++;
-        atomicWriteJson(file,s);
+        this.writeCard(file,s);
         if(s.messageId)try{await this.updateCard(file,s,true);}catch{}
       });
       keys=[];
@@ -257,7 +314,7 @@ export class DurableOutbound {
     if(keys.length>1){
       const [latest,...older]=keys;
       await this.serial(()=>{for(const key of older)this.supersede(key,latest);});
-      await this.flushCards({retiredOnly:true});
+      await this.flushCards({retiredOnly:true,retiredKeys:new Set(older)});
       keys=[latest];
     }
     if(!keys.length && this.presentationEnabled) keys.push(`reply:${replyKey}`);
@@ -277,18 +334,18 @@ export class DurableOutbound {
         while(s.presentation?.publicProgress?.length && cardBytes()>=28000) s.presentation.publicProgress.shift();
         const fits = cardBytes() < 28000;
         s.text = !delivered && fits ? clean : delivered ? '处理完成，完整答复已发送。' : '处理完成，完整答复见后续消息。';
-        s.revision++; atomicWriteJson(file, s);
+        s.revision++; this.writeCard(file, s);
         try {
           if (!s.blocked) {
             await this.updateCard(file, s, true);
             if (!delivered && fits) {
-              const latest = this.read(file); latest.finalDelivered = true; atomicWriteJson(file, latest); delivered = true;
+              const latest = this.read(file); latest.finalDelivered = true; this.writeCard(file, latest); delivered = true;
             }
           }
         } catch (error) {
           const latest = this.read(file); recordFailure(latest, error, this.now());
           if(error.deliveryUncertain)latest.deliveryUncertain=true;
-          latest.finalCardFailed = true; atomicWriteJson(file, latest);
+          latest.finalCardFailed = true; this.writeCard(file, latest);
           if(error.deliveryUncertain)throw error;
           // Final text is authoritative; failed card patch falls back.
         }
@@ -329,7 +386,7 @@ export class DurableOutbound {
         if(s.finalReplyKey!==replyKey||!s.finalDelivered||!s.messageId)continue;
         const metadata={status:record.status,url:record.url??null,title:record.title??'',error:record.error??null};
         if(JSON.stringify(s.presentation?.cloudDoc)!==JSON.stringify(metadata)){
-          s.presentation={...s.presentation,cloudDoc:metadata};s.revision++;atomicWriteJson(file,s);
+          s.presentation={...s.presentation,cloudDoc:metadata};s.revision++;this.writeCard(file,s);
         }
         if(s.sentRevision!==s.revision)await this.updateCard(file,s,true);
         attached=true;
@@ -359,7 +416,7 @@ export class DurableOutbound {
         if (JSON.stringify(previous) !== JSON.stringify(metadata)) {
           state.presentation = { ...state.presentation, report: metadata };
           state.revision++;
-          atomicWriteJson(file, state);
+          this.writeCard(file, state);
         }
         if (state.sentRevision !== state.revision) await this.updateCard(file, state, true);
         return true;

@@ -42,6 +42,37 @@ export function verifiedRecoveryHeartbeat(snapshot, identity, now = Date.now()) 
   return anchor;
 }
 
+// Match a new generation against a fresh read-only process probe while still
+// requiring the subscriber's own fresh pong. Keep probes off the steady path.
+export function createRecoveryHeartbeatReader({binding,readSupervisor,readPulse,readPid,probe,now=Date.now}) {
+  let verified, lastProbeAt=-Infinity;
+  const confirm=(pulse,pid,startedAtMs)=>verifiedRecoveryHeartbeat(pulse,{pid,startedAtMs,profile:binding.profile},now());
+  return async ()=>{
+    try {
+      const at=now(), pid=readPid(), pulse=readPulse();
+      if(!Number.isSafeInteger(pid)||pid<=0||pulse.pid!==pid)return null;
+      let supervisor;
+      try{supervisor=readSupervisor();}catch{/* A missing watchdog snapshot can still use a fresh process proof. */}
+      const identity=supervisor?.socket_identities?.[binding.bot];
+      const age=at-Date.parse(supervisor?.checked_at);
+      const matches=proof=>proof?.pid===pid&&proof.generation===pulse.generation;
+      if(matches(identity)&&age>=0&&age<=125000)return confirm(pulse,pid,identity.started_at_ms);
+      if(matches(verified)&&at>=verified.at&&at-verified.at<=60000)return confirm(pulse,pid,verified.startedAtMs);
+      if((at>=lastProbeAt&&at-lastProbeAt<10000)||!confirm(pulse,pid,pulse.started_at_ms))return null;
+      lastProbeAt=at;
+      const report=await probe();
+      const bot=report.bots?.find(row=>row.bot===binding.bot);
+      const fresh=readPulse();
+      if(!bot?.daemon_healthy||!bot.socket_verified||bot.daemon_pid!==pid||
+          bot.profile!==binding.profile||bot.socket_generation!==pulse.generation||
+          readPid()!==pid||fresh.generation!==pulse.generation)return null;
+      const check=confirm(fresh,pid,bot.subscriber_started_at_ms);
+      if(check)verified={pid,generation:fresh.generation,startedAtMs:bot.subscriber_started_at_ms,at:now()};
+      return check;
+    } catch { return null; }
+  };
+}
+
 function parseTimestamp(value) {
   if (typeof value === 'string' && /^\d{1,16}$/.test(value)) value = Number(value);
   return positiveTime(value) ? value : null;

@@ -39,6 +39,7 @@
     "daemon/codex-bridge-tasks.mjs",
     "daemon/codex-bridge-ux.mjs",
     "daemon/codex-bridge-voice.mjs",
+    "daemon/codex-bridge-wake.mjs",
     "daemon/codex-bridge-worker.mjs",
     "daemon/configure-feishu-watchdog.ps1",
     "daemon/ensure-bot.ps1",

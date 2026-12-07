@@ -4,6 +4,7 @@ import {bindingSnapshot,isBoundJob} from './codex-bridge-ux.mjs';
 const invalid=code=>Object.assign(Error(code),{code,permanent:true});
 const nativeId=value=>typeof value==='string'&&/^om_[A-Za-z0-9_-]+$/.test(value)&&!value.startsWith('om_cb_');
 const topicId=value=>typeof value==='string'&&/^(?:om|omt)_[A-Za-z0-9_-]+$/.test(value);
+const relationshipFields=['thread_id','root_id','parent_id'];
 const digestContext=(binding,event)=>digest(JSON.stringify(['native-context-v2',bindingSnapshot(binding),event.message_id??event.id,
   event.thread_id??null,event.root_id??null,event.parent_id??null]));
 function verifyMessage(binding,id,message){
@@ -13,12 +14,32 @@ function verifyMessage(binding,id,message){
     .filter(value=>typeof value==='string');
   if((message.chat_id!==undefined&&message.chat_id!==binding.chat_id)||senders.some(sender=>sender!==binding.allowed_sender_id)
     ||(message.sender?.sender_type&&message.sender.sender_type!=='user'))throw invalid('native_context_binding_mismatch');
-  for(const key of ['thread_id','root_id','parent_id']){
+  for(const key of relationshipFields){
     const value=message[key];
     if(value!==undefined&&value!==null&&value!==''&&!(key==='thread_id'?topicId(value):nativeId(value)))
       throw invalid('native_context_metadata_invalid');
   }
   return message.chat_id!==undefined&&senders.length>0;
+}
+
+function sourceMessage(rows,binding,id){
+  if(!Array.isArray(rows)||!rows.length)return;
+  const matches=rows.filter(message=>message?.message_id===id);
+  if(matches.length!==1)throw invalid('native_context_message_mismatch');
+  const message=matches[0];
+  if(verifyMessage(binding,id,message))return message;
+}
+
+function applyRelationships(binding,event,message,complete){
+  const result={...event};
+  for(const key of relationshipFields){
+    const value=message[key];
+    // On a complete response, an omitted field means no relationship.
+    if(value)result[key]=value;else if(complete)delete result[key];
+  }
+  if(complete)result.native_context_verified=digestContext(binding,result);
+  else delete result.native_context_verified;
+  return result;
 }
 
 // Some subscriber compact formats omit native relationships. Enrich only these
@@ -29,38 +50,22 @@ export async function hydrateNativeContext(binding,event,request){
   if(event.synthetic_callback)return event;
   if(!nativeId(id))throw invalid('native_context_source_invalid');
   if(event.native_context_verified===digestContext(binding,event))return event;
+
+  // The raw response carries root/parent/thread together. A successful lookup
+  // needs one API request. Validate outside the transport catch so a conflicting
+  // identity or malformed relationship cannot be replaced by a second lookup.
   let response;
-  try{response=await request(binding,['im','+messages-mget','--message-ids',id,'--format','json']);}
+  try{response=await request(binding,['api','GET',`/open-apis/im/v1/messages/${id}`]);}catch{}
+  const raw=sourceMessage(response?.items,binding,id);
+  if(raw)return applyRelationships(binding,event,raw,true);
+
+  // An unavailable endpoint or an unsupported response may use the friendly
+  // CLI shape. That shape can omit root_id and replace parent_id with reply_to.
+  try{response=await request(binding,['im','+messages-mget','--message-ids',id,'--format','json','--no-reactions']);}
   catch{return event;}
-  const messages=response?.messages;
-  if(!Array.isArray(messages)||!messages.length)return event;
-  const matches=messages.filter(message=>message?.message_id===id);
-  if(matches.length!==1)throw invalid('native_context_message_mismatch');
-  let message=matches[0];
-  // Missing identity fields are an unavailable capability; conflicting fields
-  // are a scope violation, never a reason to send into a different conversation.
-  if(!verifyMessage(binding,id,message))return event;
-  let complete=true;
-  // CLI's friendly output replaces parent_id with reply_to and omits root_id.
-  // Only relational messages need one raw read to recover that lost metadata.
-  if((message.reply_to||message.thread_id)&&(message.root_id===undefined||message.parent_id===undefined)){
-    let raw;
-    try{raw=await request(binding,['api','GET',`/open-apis/im/v1/messages/${id}`]);}catch{}
-    if(Array.isArray(raw?.items)&&raw.items.length){
-      const exact=raw.items.filter(item=>item?.message_id===id);
-      if(exact.length!==1)throw invalid('native_context_message_mismatch');
-      if(!verifyMessage(binding,id,exact[0]))return event;
-      message=exact[0];
-    }else complete=false;
-  }
-  const result={...event};
-  for(const key of ['thread_id','root_id','parent_id']){
-    const value=message[key];
-    // Absence in a verified API result means no relationship. Never retain a
-    // contradictory stale/fabricated compact field once the source is verified.
-    if(value)result[key]=value;else if(complete)delete result[key];
-  }
-  if(complete)result.native_context_verified=digestContext(binding,result);
-  else delete result.native_context_verified;
-  return result;
+  const fallback=sourceMessage(response?.messages,binding,id);
+  if(!fallback)return event;
+  const relational=fallback.reply_to||fallback.thread_id||fallback.root_id||fallback.parent_id;
+  const complete=!relational||(fallback.root_id!==undefined&&fallback.parent_id!==undefined);
+  return applyRelationships(binding,event,fallback,complete);
 }

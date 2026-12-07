@@ -86,10 +86,15 @@ export async function updateStreamCard({file,s,final,binding,request,now,onMessa
   if(!current.cardId){
     // Entity creation has no UUID in the official schema. A crash here may
     // leave an unsent entity, but must never create two visible messages.
-    const initialCard=streamCard('',false,s.presentation);
+    const hasControls=final && Boolean(s.presentation?.interactions?.length);
+    const initialCard=streamCard(s.text,final,hasControls?{...s.presentation,interactions:[]}:s.presentation);
+    // Preserve the legacy adapter's literal progress text.
+    if(!final && !s.presentation && s.text)
+      initialCard.body.elements.find(element=>element.element_id==='answer').content=s.text;
     const result=await request(binding,['api','POST','/open-apis/cardkit/v1/cards','--data',JSON.stringify({type:'card_json',data:JSON.stringify(initialCard)})]);
     if(!/^[A-Za-z0-9_-]+$/.test(result?.card_id??''))throw Error('card_entity_id_missing');
-    current=merge({cardId:result.card_id,cardSequence:0,lastAppliedCard:initialCard});
+    current=merge({cardId:result.card_id,cardSequence:0,lastAppliedCard:initialCard,
+      ...(!hasControls?{cardSeed:{revision:s.revision,final}}:{})});
   }
   if(!current.messageId){
     const content=JSON.stringify({type:'card',data:{card_id:current.cardId}});
@@ -103,6 +108,18 @@ export async function updateStreamCard({file,s,final,binding,request,now,onMessa
   // Persist the actual message binding before publishing clickable controls.
   // The hook is idempotent and also runs when resuming an already-sent card.
   await onMessage?.(current.messageId,current.presentation??s.presentation);
+  // Creation alone is not delivery. After the IM send is acknowledged, its
+  // seed revision is visible; a newer revision may still need its own PUT.
+  if(current.cardSeed && !current.cardPending && !current.cardBatch){
+    const {revision,final:seedFinal}=current.cardSeed;
+    current=read();
+    if((current.sentRevision??0)<revision){
+      Object.assign(current,{sentRevision:revision,lastSentAt:now(),retryAt:0,attempts:0});
+      if(seedFinal)current.cardClosed=true;
+    }
+    delete current.cardSeed;
+    atomicWriteJson(file,current);
+  }
   // Finish an uncertain operation with its original sequence+uuid before
   // advancing. This also drains an older queued progress snapshot before final.
   const apply=async operation=>{
@@ -157,6 +174,12 @@ export async function updateStreamCard({file,s,final,binding,request,now,onMessa
   if(current.sentRevision>=s.revision && (!final || current.cardClosed))return;
   const targetCard=final || s.presentation || current.cardStreamingFallback
     ?streamCard(s.text,final,{...s.presentation,streaming:!current.cardStreamingFallback}):null;
+  if(final && current.lastAppliedCard &&
+      JSON.stringify(current.lastAppliedCard)===JSON.stringify(targetCard)){
+    const delivered={sentRevision:s.revision,lastSentAt:now(),retryAt:0,attempts:0};
+    if(final)delivered.cardClosed=true;
+    merge(delivered);return;
+  }
   // Preserve the original no-presentation adapter, including raw answer text.
   const plan=targetCard?planCardUpdate(current.lastAppliedCard,targetCard,{final}):{mode:'elements',updates:[{elementId:'answer',content:s.text}]};
   if(plan.mode==='none'){

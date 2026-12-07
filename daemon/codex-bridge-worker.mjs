@@ -34,7 +34,7 @@ import { sanitizeFeishuReply } from './codex-bridge-sanitize.mjs';
 import { DurableInbox, digest } from './codex-bridge-inbox.mjs';
 import { prepareInbound } from './codex-bridge-media.mjs';
 import { atomicWriteJson, atomicWriteText, createStatusPublisher } from './codex-bridge-storage.mjs';
-import { createLarkTransport, resolveLarkAppId } from './codex-bridge-lark.mjs';
+import { capture, createLarkTransport, resolveLarkAppId } from './codex-bridge-lark.mjs';
 import { DurableReactions } from './codex-bridge-reactions.mjs';
 import { DurableOutbound } from './codex-bridge-outbound.mjs';
 import { FileOutbox } from './codex-bridge-files.mjs';
@@ -44,11 +44,12 @@ import { DurableReplyRouter, selectReplyRoute } from './codex-bridge-reply-routi
 import { NativeInteractions } from './codex-bridge-native-runtime.mjs';
 import { CloudDocOutbox } from './codex-bridge-cloud-docs.mjs';
 import { hydrateNativeContext } from './codex-bridge-native-context.mjs';
-import { preflightManaged, submitManagedPrompt } from './codex-bridge-app-server.mjs';
+import { ManagedProxyPool, WindowsWriterResolver, submitManagedPrompt } from './codex-bridge-app-server.mjs';
 import { UX_PROMPT, bindingSnapshot, isBoundJob } from './codex-bridge-ux.mjs';
 import { buildStatusReply, lookupMessageAppLink, parseStatusQuery } from './codex-bridge-status-query.mjs';
-import { HistoryRecovery, hasNewerLiveInput, historyRequestArgs, verifiedRecoveryHeartbeat } from './codex-bridge-history-recovery.mjs';
+import { HistoryRecovery, createRecoveryHeartbeatReader, hasNewerLiveInput, historyRequestArgs } from './codex-bridge-history-recovery.mjs';
 import { syncReceiptDiagnostic } from './codex-bridge-idle.mjs';
+import { WakeSignal } from './codex-bridge-wake.mjs';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DAEMON_DIR = path.dirname(SCRIPT_PATH);
@@ -523,19 +524,25 @@ async function waitForRolloutFinal(rolloutPath, startOffset, messageId, onCommen
 }
 
 async function resolveActivePty(binding) {
-  const result = await runChildCapture('powershell.exe', [
-    '-NoProfile',
-    '-ExecutionPolicy', 'Bypass',
-    '-File', RESOLVE_CODEX_PTY_PATH,
-    '-ThreadId', binding.codex_thread_id,
-    '-CodexHome', config.runtime.codex_home,
-    '-RpcScript', ORCA_PTY_RPC_PATH,
-  ], { cwd: DAEMON_DIR });
-  const resolved = JSON.parse(result.stdout.trim());
-  if (resolved.ok !== true) throw new Error(`pty_resolve_failed:${resolved.error ?? 'unknown'}`);
-  if (resolved.transport === 'codex_app_server') {
-    await preflightManaged(config.runtime, binding, resolved, { children: activeChildren });
+  const resolver = writerResolvers.get(binding.bot);
+  let resolved;
+  try {
+    resolved = await resolver.resolve(binding.codex_thread_id);
+  } catch (error) {
+    if (stopping || !/^writer_resolver_(exit|timeout|invalid_response|input_error)$/.test(error?.message ?? ''))
+      throw error;
+    const result = await runChildCapture('powershell.exe', [
+      '-NoProfile',
+      '-ExecutionPolicy', 'Bypass',
+      '-File', RESOLVE_CODEX_PTY_PATH,
+      '-ThreadId', binding.codex_thread_id,
+      '-CodexHome', config.runtime.codex_home,
+      '-RpcScript', ORCA_PTY_RPC_PATH,
+    ], { cwd: DAEMON_DIR });
+    resolved = JSON.parse(result.stdout.trim());
   }
+  if (resolved.ok !== true) throw new Error(`pty_resolve_failed:${resolved.error ?? 'unknown'}`);
+  if (resolved.thread_id !== binding.codex_thread_id) throw new Error('pty_resolve_thread_mismatch');
   return resolved.active_writer === true ? resolved : null;
 }
 
@@ -559,12 +566,12 @@ async function resolveOrcaTerminalHandle(pty) {
 }
 
 async function runPtyTurn(binding, event, prompt, replyPath, pty, onCommentary, submitOnly = false) {
-  const rolloutPath = findRolloutPath(binding.codex_thread_id);
-  const startOffset = fs.statSync(rolloutPath).size;
+  const rolloutPath = submitOnly ? undefined : findRolloutPath(binding.codex_thread_id);
+  const startOffset = rolloutPath ? fs.statSync(rolloutPath).size : undefined;
   const safePrompt = prompt.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
   if (pty.transport === 'codex_app_server') {
     await submitManagedPrompt(config.runtime, binding, pty, safePrompt,
-      event.message_id ?? event.id, { children: activeChildren });
+      event.message_id ?? event.id, { children: activeChildren, pool: managedPools.get(binding.bot) });
     if (submitOnly) return;
     const reply = await waitForRolloutFinal(rolloutPath, startOffset,
       event.message_id ?? event.id ?? '', onCommentary);
@@ -1135,18 +1142,20 @@ async function mainLoop() {
 const LARK_ENTRY = path.join(process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'), 'npm', 'node_modules', '@larksuite', 'cli', 'bin', process.platform === 'win32' ? 'lark-cli.exe' : 'lark-cli');
 const INBOX_ROOT = path.join(DAEMON_DIR, 'state', 'codex-inbox-v2');
 
-function readRecoveryHeartbeat(binding) {
-  try {
-    const supervisor=readJson(path.join(DAEMON_DIR,'state','watchdog.json'));
-    const age=Date.now()-Date.parse(supervisor.checked_at);
-    const identity=supervisor.socket_identities?.[binding.bot];
-    if(!identity || !Number.isFinite(age) || age<0 || age>125000)return null;
-    const pid=Number(fs.readFileSync(path.join(TEMP_DIR,`lark-${binding.bot}.pid`),'ascii').trim());
-    if(!Number.isInteger(pid) || identity.pid!==pid)return null;
-    const snapshot=readJson(path.join(TEMP_DIR,`lark-${binding.bot}-ws-health.json`));
-    if(snapshot.generation!==identity.generation)return null;
-    return verifiedRecoveryHeartbeat(snapshot,{pid,startedAtMs:identity.started_at_ms,profile:binding.profile});
-  } catch { return null; }
+function createRecoveryHeartbeat(binding) {
+  return createRecoveryHeartbeatReader({
+    binding,
+    readSupervisor:()=>readJson(path.join(DAEMON_DIR,'state','watchdog.json')),
+    readPulse:()=>readJson(path.join(TEMP_DIR,`lark-${binding.bot}-ws-health.json`)),
+    readPid:()=>Number(fs.readFileSync(path.join(TEMP_DIR,`lark-${binding.bot}.pid`),'ascii').trim()),
+    probe:async()=>{
+      const {stdout}=await capture('powershell.exe',['-NoProfile','-NonInteractive','-File',
+        path.join(DAEMON_DIR,'status-codex-bridge.ps1')],{
+        cwd:DAEMON_DIR,timeoutMs:10000,children:activeChildren,
+      });
+      return JSON.parse(stdout.trim().replace(/^\uFEFF/,''));
+    },
+  });
 }
 
 async function lark(binding, args, cwd = DAEMON_DIR) {
@@ -1166,6 +1175,17 @@ async function sendDurableText(binding, text, key) {
 
 
 async function durableBotLoops(binding) {
+  const managedPool=new ManagedProxyPool();
+  const writerResolver = new WindowsWriterResolver({
+    script: RESOLVE_CODEX_PTY_PATH,
+    home: config.runtime.codex_home,
+    rpcScript: ORCA_PTY_RPC_PATH,
+    children: activeChildren,
+  });
+  managedPools.set(binding.bot,managedPool);
+  writerResolvers.set(binding.bot,writerResolver);
+  const intakeWake=new WakeSignal(), dispatchWake=new WakeSignal(), statusWake=new WakeSignal(),
+    cardsWake=new WakeSignal();
   let reactions;
   try {
     reactions=new DurableReactions({root:path.join(DAEMON_DIR,'state','reactions-v1'),binding,
@@ -1190,6 +1210,7 @@ async function durableBotLoops(binding) {
   const outbound = new DurableOutbound(path.join(DAEMON_DIR, 'state', 'outbound-v3'), binding, lark, {
     presentationEnabled:true,minIntervalMs:2000,sendMessage:args=>router.send(args),
     resolveMessageLink,
+    onCardPending:()=>cardsWake.notify(),
     onCardMessage:(messageId,presentation)=>{
       if(presentation?.actionContext)actions.bindMessage(presentation.actionContext,messageId);
       if(presentation?.nativeContext)nativeInteractions.bindMessage(presentation.nativeContext,messageId);
@@ -1230,8 +1251,7 @@ async function durableBotLoops(binding) {
   inbox = new DurableInbox(INBOX_ROOT, binding.bot, {
     isLocalQuery:job=>isBoundJob(binding,job) && Boolean(parseStatusQuery(job.event)),
     localQuery:async job=>{
-      const event=await hydrateNativeContext(binding,job.event,(b,args)=>
-        quickLinkRequest(b,args[1]==='+messages-mget'?[...args,'--no-reactions']:args));
+      const event=await hydrateNativeContext(binding,job.event,quickLinkRequest);
       if(!event.native_context_verified) {
         if(job.event.parent_id || job.event.root_id || job.event.thread_id)
           return {text:'暂时无法核实所引用的任务。请稍后重试。'};
@@ -1287,14 +1307,16 @@ async function durableBotLoops(binding) {
       delete job.notice;delete job.pendingProgress;inbox.save(job);
     }
   }
-  const loop = async (name,fn,delay=500) => {
+  const loop = async (name,fn,delay=500,wake) => {
     while (!stopping) {
-      try { await fn(); }
+      try {
+        if (await fn() === true && wake) continue;
+      }
       catch {
         lastError={at:new Date().toISOString(),bot:binding.bot,stage:name,error:'operation_failed'};
         log('inbox_loop_error',{bot:binding.bot,stage:name});
       }
-      await sleep(delay);
+      if(wake)await wake.wait(delay);else await sleep(delay);
     }
   };
   let actionDrain={blocked:0,pending:0};
@@ -1302,14 +1324,15 @@ async function durableBotLoops(binding) {
     if(!isAuthorizedEvent(binding,event) || !isFreshEvent(event))return false;
     const id=event.message_id??event.id;
     if(seenIds.includes(id) || inbox.jobs.has(id))return false;
-    inbox.enqueue({...event,bridge_binding:bindingSnapshot(binding)});
+    const job=inbox.enqueue({...event,bridge_binding:bindingSnapshot(binding)});
+    if(inbox.isLocalQuery(job))statusWake.notify();else dispatchWake.notify();
     return true;
   };
   const recovery=new HistoryRecovery({
     stateFile:path.join(DAEMON_DIR,'state','history-recovery-v1',`${binding.bot}.json`),binding,
     mode:binding.history_recovery_mode??'audit',
     maxEventAgeMs:config.runtime.max_event_age_ms,maxInboundBytes:config.runtime.max_inbound_bytes,
-    readHeartbeat:()=>readRecoveryHeartbeat(binding),
+    readHeartbeat:createRecoveryHeartbeat(binding),
     readHistory:window=>contextRequest(binding,historyRequestArgs(window,binding)),
     drainIntake:()=>{
       try {
@@ -1383,17 +1406,31 @@ async function durableBotLoops(binding) {
       current_message_id:[...inbox.jobs.values()].find(j=>!['done','failed'].includes(j.status))?.id??null,
       delivery_stalled:(stats.awaiting_delivery_count>0 && stats.oldest_undelivered_seconds>120) || stats.oldest_queued_seconds>120});
   };
-  await Promise.all([loop('intake',intake),loop('dispatch',()=>inbox.dispatchOne()),
-    loop('local-status',()=>inbox.dispatchLocalQuery(),250),
+  let watcher;
+  try {
+    watcher=fs.watch(path.dirname(binding.logPath),{persistent:false},(_change,name)=>{
+      if(!name||String(name).toLowerCase()===path.basename(binding.logPath).toLowerCase())intakeWake.notify();
+    });
+    watcher.on('error',()=>watcher.close());
+  } catch { /* Regular polling remains the authority. */ }
+  try { await Promise.all([loop('intake',intake,500,intakeWake),loop('dispatch',()=>inbox.dispatchOne(),500,dispatchWake),
+    loop('local-status',()=>inbox.dispatchLocalQuery(),250,statusWake),
     loop('history-recovery',()=>recovery.tick(),5000),
     loop('actions',()=>{actionDrain=actions.drain({binding,inbox});}),
     loop('native-actions',()=>nativeInteractions.drain(),1000),loop('cloud-docs',()=>cloudDocs.flush(),1000),
     loop('watch',watch),loop('replies',()=>inbox.deliverReplies()),loop('receipts',receipts,1000),
-    loop('cards',()=>outbound.flushCards(),1000),loop('files',()=>files.flush(),1000),
+    loop('cards',()=>outbound.flushCards(),1000,cardsWake),loop('files',()=>files.flush(),1000),
     loop('report-updates',()=>files.flushReportUpdates(),1000),
     loop('successor-links',()=>outbound.flushSuccessorLinks(),2000),
     loop('reaction-observe',()=>reactions?.observe(inbox.jobs.values()),500),
     loop('reactions',()=>reactions?.flush(),1000)]);
+  } finally {
+    watcher?.close();
+    managedPool.close();
+    managedPools.delete(binding.bot);
+    writerResolver.close();
+    writerResolvers.delete(binding.bot);
+  }
 }
 
 let args;
@@ -1413,6 +1450,8 @@ let progressIds = [];
 let lastSuccessAt = null;
 let lastError = null;
 const activeChildren = new Set();
+const managedPools = new Map();
+const writerResolvers = new Map();
 const receiptPromises = new Map();
 const botStates = {};
 const retryCounts = new Map();
@@ -1420,6 +1459,8 @@ const retryCounts = new Map();
 function cleanup() {
   stopping = true;
   if (heartbeatTimer) clearInterval(heartbeatTimer);
+  for(const pool of managedPools.values())pool.close();
+  for (const resolver of writerResolvers.values()) resolver.close();
   for (const child of activeChildren) {
     if (!child.killed) child.kill();
   }

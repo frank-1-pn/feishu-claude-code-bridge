@@ -1,8 +1,11 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Single')]
 param(
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Single')]
     [ValidatePattern('^[0-9a-fA-F-]{36}$')]
     [string]$ThreadId,
+
+    [Parameter(Mandatory = $true, ParameterSetName = 'Stdin')]
+    [switch]$RequestsFromStdin,
 
     [Parameter(Mandatory = $true)]
     [string]$CodexHome,
@@ -79,96 +82,150 @@ public static class CodexWriterLockProbe {
 }
 
 $resolvedHome = [IO.Path]::GetFullPath($CodexHome)
-$lockDirectory = Join-Path $resolvedHome 'thread-writer-locks'
-$lockPath = [IO.Path]::GetFullPath((Join-Path $lockDirectory "$ThreadId.lock"))
-if (-not $lockPath.StartsWith(([IO.Path]::GetFullPath($lockDirectory) + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'Resolved writer lock escaped the expected directory.'
-}
+$script:verifiedManaged = $null
 
-if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
-    @{ ok = $true; active_writer = $false; thread_id = $ThreadId } | ConvertTo-Json -Compress
-    exit 0
-}
-
-$writerPids = @([CodexWriterLockProbe]::GetLockingProcessIds($lockPath))
-if ($writerPids.Count -eq 0) {
-    @{ ok = $true; active_writer = $false; thread_id = $ThreadId } | ConvertTo-Json -Compress
-    exit 0
-}
-
-$processes = @(Get-CimInstance Win32_Process)
-$byPid = @{}
-foreach ($process in $processes) { $byPid[[int]$process.ProcessId] = $process }
-
-# New Orca versions share an already running managed app-server. It is the
-# writer, not a descendant of a PTY. Verify identity before returning this route;
-# the worker additionally verifies the exact loaded thread and its bound cwd.
-$daemonPidFile = Join-Path $resolvedHome 'app-server-daemon\daemon.pid'
-if ($writerPids.Count -eq 1 -and (Test-Path -LiteralPath $daemonPidFile -PathType Leaf)) {
-    $daemonRecord = Get-Content -LiteralPath $daemonPidFile -Raw | ConvertFrom-Json
-    $writer = $byPid[[int]$writerPids[0]]
-    if ($writer -and [int]$daemonRecord.pid -eq [int]$writer.ProcessId -and $writer.Name -eq 'codex.exe') {
-        $exe = [string]$writer.ExecutablePath
-        if ($exe.StartsWith('\\?\')) { $exe = $exe.Substring(4) }
-        $exe = [IO.Path]::GetFullPath($exe)
-        $packagePrefix = [IO.Path]::GetFullPath((Join-Path $resolvedHome 'packages\app-server-daemon')) + [IO.Path]::DirectorySeparatorChar
-        $started = (Get-Process -Id ([int]$writer.ProcessId) -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc()
-        if ($exe.StartsWith($packagePrefix, [StringComparison]::OrdinalIgnoreCase) -and
-            $writer.CommandLine -match '(?:^|\s)app-server(?:\s|$)' -and
-            $writer.CommandLine -match '(?:^|\s)--managed-daemon(?:\s|$)' -and
-            [string]$started -eq [string]$daemonRecord.processStartTime) {
-            @{ ok = $true; active_writer = $true; transport = 'codex_app_server';
-               thread_id = $ThreadId; writer_pid = [int]$writer.ProcessId;
-               daemon_exe = $exe } | ConvertTo-Json -Compress
-            exit 0
-        }
+function Test-ManagedProcessGeneration {
+    param([int]$WriterPid, [string]$WriterStartedAt, [string]$Executable)
+    $process = $null
+    try {
+        $process = [Diagnostics.Process]::GetProcessById($WriterPid)
+        return ([string]$process.StartTime.ToFileTimeUtc() -eq $WriterStartedAt -and
+            (-not $Executable -or [IO.Path]::GetFullPath($process.MainModule.FileName) -ieq $Executable) -and
+            -not $process.HasExited)
+    } catch {
+        # Native process metadata can be unavailable. Re-run the complete CIM check.
+        return $false
+    } finally {
+        if ($process) { $process.Dispose() }
     }
 }
 
-$nodePath = (Get-Command node.exe -ErrorAction Stop).Source
-$sessionsResult = & $nodePath $RpcScript --mode list | ConvertFrom-Json
-$sessions = @($sessionsResult.sessions)
+function Resolve-ThreadWriter {
+    param([Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$ThreadId)
 
-$matches = @()
-foreach ($writerPid in $writerPids) {
-    $writer = $byPid[[int]$writerPid]
-    if (-not $writer -or $writer.Name -ne 'codex.exe') { continue }
-    $ancestors = @{}
-    $cursor = $writer
-    for ($depth = 0; $depth -lt 24 -and $cursor; $depth++) {
-        $ancestors[[int]$cursor.ProcessId] = $true
-        $parentPid = [int]$cursor.ParentProcessId
-        if ($parentPid -le 0 -or -not $byPid.ContainsKey($parentPid)) { break }
-        $cursor = $byPid[$parentPid]
+    $lockDirectory = Join-Path $resolvedHome 'thread-writer-locks'
+    $lockPath = [IO.Path]::GetFullPath((Join-Path $lockDirectory "$ThreadId.lock"))
+    if (-not $lockPath.StartsWith(([IO.Path]::GetFullPath($lockDirectory) + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Resolved writer lock escaped the expected directory.'
     }
-    foreach ($session in $sessions) {
-        $ptyPid = [int]$session.pid
-        if ($ancestors.ContainsKey($ptyPid)) {
-            $matches += [pscustomobject]@{
-                writer_pid = [int]$writerPid
-                pty_pid = $ptyPid
-                pty_session_id = [string]$session.sessionId
+
+    if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
+        return @{ ok = $true; active_writer = $false; thread_id = $ThreadId }
+    }
+
+    $writerPids = @([CodexWriterLockProbe]::GetLockingProcessIds($lockPath))
+    if ($writerPids.Count -eq 0) {
+        return @{ ok = $true; active_writer = $false; thread_id = $ThreadId }
+    }
+
+    # New Orca versions share an already running managed app-server. It is the
+    # writer, not a descendant of a PTY. Verify identity before returning this route;
+    # the worker additionally verifies the exact loaded thread and its bound cwd.
+    $daemonPidFile = Join-Path $resolvedHome 'app-server-daemon\daemon.pid'
+    if ($writerPids.Count -eq 1 -and (Test-Path -LiteralPath $daemonPidFile -PathType Leaf)) {
+        $daemonRecord = Get-Content -LiteralPath $daemonPidFile -Raw | ConvertFrom-Json
+        $lockPid = [int]$writerPids[0]
+        $startedAt = [string]$daemonRecord.processStartTime
+        $known = $script:verifiedManaged
+        if ($lockPid -eq [int]$daemonRecord.pid) {
+            # Only reuse the command-line classification. The writer lock, daemon
+            # PID record, native process image, and creation time are checked anew.
+            if (-not ($known -and $known.pid -eq $lockPid -and $known.start -eq $startedAt -and
+                [Diagnostics.Stopwatch]::GetTimestamp() -lt $known.expires -and
+                (Test-ManagedProcessGeneration $lockPid $startedAt $known.exe))) {
+                $script:verifiedManaged = $known = $null
+                $writer = Get-CimInstance Win32_Process -Filter "ProcessId = $lockPid"
+                if ($writer -and [int]$writer.ProcessId -eq $lockPid -and $writer.Name -eq 'codex.exe' -and $writer.ExecutablePath) {
+                    $exe = [string]$writer.ExecutablePath
+                    if ($exe.StartsWith('\\?\')) { $exe = $exe.Substring(4) }
+                    $exe = [IO.Path]::GetFullPath($exe)
+                    $packageRoot = [IO.Path]::GetFullPath((Join-Path $resolvedHome 'packages\app-server-daemon')) + [IO.Path]::DirectorySeparatorChar
+                    if ($exe.StartsWith($packageRoot, [StringComparison]::OrdinalIgnoreCase) -and
+                        $writer.CommandLine -match '(?:^|\s)app-server(?:\s|$)' -and
+                        $writer.CommandLine -match '(?:^|\s)--managed-daemon(?:\s|$)' -and
+                        (Test-ManagedProcessGeneration $lockPid $startedAt)) {
+                        $script:verifiedManaged = $known = @{
+                            pid = $lockPid
+                            start = $startedAt
+                            exe = $exe
+                            expires = [Diagnostics.Stopwatch]::GetTimestamp() + 30 * [Diagnostics.Stopwatch]::Frequency
+                        }
+                    }
+                }
+            }
+            if ($known) {
+                return @{ ok = $true; active_writer = $true; transport = 'codex_app_server';
+                   thread_id = $ThreadId; writer_pid = $lockPid;
+                   writer_started_at = $startedAt; daemon_exe = $known.exe }
             }
         }
     }
-}
+    $script:verifiedManaged = $null
 
-if ($matches.Count -ne 1) {
-    @{
-        ok = $false
-        error = if ($matches.Count -eq 0) { 'writer_pty_not_found' } else { 'writer_pty_ambiguous' }
+    $processes = @(Get-CimInstance Win32_Process)
+    $byPid = @{}
+    foreach ($process in $processes) { $byPid[[int]$process.ProcessId] = $process }
+
+    $nodePath = (Get-Command node.exe -ErrorAction Stop).Source
+    $sessionsResult = & $nodePath $RpcScript --mode list | ConvertFrom-Json
+    $sessions = @($sessionsResult.sessions)
+
+    $matches = @()
+    foreach ($writerPid in $writerPids) {
+        $writer = $byPid[[int]$writerPid]
+        if (-not $writer -or $writer.Name -ne 'codex.exe') { continue }
+        $ancestors = @{}
+        $cursor = $writer
+        for ($depth = 0; $depth -lt 24 -and $cursor; $depth++) {
+            $ancestors[[int]$cursor.ProcessId] = $true
+            $parentPid = [int]$cursor.ParentProcessId
+            if ($parentPid -le 0 -or -not $byPid.ContainsKey($parentPid)) { break }
+            $cursor = $byPid[$parentPid]
+        }
+        foreach ($session in $sessions) {
+            $ptyPid = [int]$session.pid
+            if ($ancestors.ContainsKey($ptyPid)) {
+                $matches += [pscustomobject]@{
+                    writer_pid = [int]$writerPid
+                    pty_pid = $ptyPid
+                    pty_session_id = [string]$session.sessionId
+                }
+            }
+        }
+    }
+
+    if ($matches.Count -ne 1) {
+        return @{
+            ok = $false
+            error = if ($matches.Count -eq 0) { 'writer_pty_not_found' } else { 'writer_pty_ambiguous' }
+            thread_id = $ThreadId
+            writer_count = $writerPids.Count
+            match_count = $matches.Count
+        }
+    }
+
+    return @{
+        ok = $true
+        active_writer = $true
         thread_id = $ThreadId
-        writer_count = $writerPids.Count
-        match_count = $matches.Count
-    } | ConvertTo-Json -Compress
-    exit 2
+        writer_pid = $matches[0].writer_pid
+        pty_pid = $matches[0].pty_pid
+        pty_session_id = $matches[0].pty_session_id
+    }
 }
 
-@{
-    ok = $true
-    active_writer = $true
-    thread_id = $ThreadId
-    writer_pid = $matches[0].writer_pid
-    pty_pid = $matches[0].pty_pid
-    pty_session_id = $matches[0].pty_session_id
-} | ConvertTo-Json -Compress
+if ($RequestsFromStdin) {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    while ($null -ne ($line = [Console]::In.ReadLine())) {
+        if ($line -cnotmatch '^[0-9a-fA-F-]{36}$') { exit 2 }
+        try { $reply = Resolve-ThreadWriter -ThreadId $line }
+        catch { $reply = @{ ok = $false; error = 'writer_probe_failed'; thread_id = $line } }
+        [Console]::Out.WriteLine(($reply | ConvertTo-Json -Compress))
+        [Console]::Out.Flush()
+    }
+    exit 0
+}
+
+$resolved = Resolve-ThreadWriter -ThreadId $ThreadId
+$resolved | ConvertTo-Json -Compress
+if (-not $resolved.ok) { exit 2 }

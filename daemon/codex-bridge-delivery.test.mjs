@@ -44,7 +44,9 @@ function fixture(t,{cardFail=false,fileFail=false,interactions=true}={}){
   };
   const card=()=>{
     const update=calls.filter(a=>a[1]==='PUT').at(-1);
-    return JSON.parse(JSON.parse(update.at(-1)).card.data);
+    if(update)return JSON.parse(JSON.parse(update.at(-1)).card.data);
+    const create=calls.find(a=>a[1]==='POST'&&a[2]==='/open-apis/cardkit/v1/cards');
+    return JSON.parse(JSON.parse(create.at(-1)).data);
   };
   const callback=(job,action,form_value)=>{
     const s=outbound.read(outbound.file('card',`reply:${job.replyKey}`));

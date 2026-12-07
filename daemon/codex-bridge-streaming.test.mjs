@@ -54,15 +54,16 @@ test('planner preserves structural, phase, summary, disabled-stream and final tr
 test('same-layout presentation uses element endpoints; an unchanged snapshot acknowledges revision without network', async t => {
   const f = fixture(t);
   await f.update({ key: 'turn', revision: 1, text: 'one', presentation: presentation('one') });
-  assert.equal(f.calls.filter(call => call[1] === 'POST').length, 2);
-  assert.match(f.calls.at(-1)[2], /\/elements\/answer\/content$/);
+  assert.deepEqual(f.calls.map(call=>call[1]), ['POST','POST']);
+  assert.deepEqual(JSON.parse(JSON.parse(f.calls[0].at(-1)).data),streamCard('one',false,presentation('one')));
+  assert.equal(f.read().sentRevision,1);
   await f.update({ revision: 2, text: 'one two', presentation: presentation('one two') });
   const writes = f.calls.filter(call => call[1] === 'PUT');
-  assert.deepEqual(writes.map(call => JSON.parse(call.at(-1)).sequence), [1, 2, 3]);
-  assert.deepEqual(writes.slice(1).map(call => call[2].split('/').at(-2)), ['answer', 'progress_text_0']);
+  assert.deepEqual(writes.map(call => JSON.parse(call.at(-1)).sequence), [1, 2]);
+  assert.deepEqual(writes.map(call => call[2].split('/').at(-2)), ['answer', 'progress_text_0']);
   assert.equal(f.read().sentRevision, 2); assert.deepEqual(f.read().lastAppliedCard, streamCard('one two', false, presentation('one two')));
   const count = f.calls.length; await f.update({ revision: 3 });
-  assert.equal(f.calls.length, count); assert.equal(f.read().sentRevision, 3); assert.equal(f.read().cardSequence, 3);
+  assert.equal(f.calls.length, count); assert.equal(f.read().sentRevision, 3); assert.equal(f.read().cardSequence, 2);
 });
 
 test('partial batch does not acknowledge the whole revision and replays exact uncertain operation before newer snapshot', async t => {
@@ -72,14 +73,14 @@ test('partial batch does not acknowledge the whole revision and replays exact un
   f.hook(async args => { if (args[2].includes('/elements/progress_text_0/') && !failed) { failed = structuredClone(args); throw Error('accepted but acknowledgment lost'); } });
   await assert.rejects(f.update({ revision: 2, text: 'one two', presentation: presentation('one two') }), /acknowledgment/);
   const interrupted = f.read();
-  assert.equal(interrupted.sentRevision, 1); assert.equal(interrupted.cardSequence, 2);
+  assert.equal(interrupted.sentRevision, 1); assert.equal(interrupted.cardSequence, 1);
   assert.equal(interrupted.cardBatch.next, 1); assert.deepEqual(interrupted.cardPending.body, JSON.parse(failed.at(-1)));
   assert.equal(interrupted.lastAppliedCard.body.elements[1].content, 'one two');
   const offset = f.calls.length;
   await f.update({ revision: 3, text: 'one two three', presentation: presentation('one two three') });
   assert.deepEqual(f.calls[offset], failed);
-  assert.deepEqual(f.calls.slice(offset).map(args => JSON.parse(args.at(-1)).sequence), [3, 4, 5]);
-  assert.equal(f.read().sentRevision, 3); assert.equal(f.read().cardSequence, 5);
+  assert.deepEqual(f.calls.slice(offset).map(args => JSON.parse(args.at(-1)).sequence), [2, 3, 4]);
+  assert.equal(f.read().sentRevision, 3); assert.equal(f.read().cardSequence, 4);
   assert.equal(f.read().cardPending, undefined); assert.equal(f.read().cardBatch, undefined);
   assert.deepEqual(f.read().lastAppliedCard, streamCard('one two three', false, presentation('one two three')));
 });
@@ -93,7 +94,7 @@ test('final drains unfinished element batch then closes by full card; stale prog
   const offset = f.calls.length;
   await f.update({ revision: 3, text: '最终结论', final: true, presentation: { status: 'complete' } }, true);
   assert.deepEqual(f.calls[offset], failed);
-  const last = JSON.parse(f.calls.at(-1).at(-1)); assert.equal(last.sequence, 4);
+  const last = JSON.parse(f.calls.at(-1).at(-1)); assert.equal(last.sequence, 3);
   assert.equal(JSON.parse(last.card.data).config.streaming_mode, false); assert.equal(f.read().cardClosed, true);
   const count = f.calls.length; await f.update({ revision: 4, text: 'late progress' });
   assert.equal(f.calls.length, count); assert.equal(f.read().sentRevision, 3);
@@ -126,12 +127,97 @@ test('phase transitions send full cards and final waits behind an in-flight cont
   const count = f.calls.length; out.progress('[整理] 迟到内容', 'turn'); await out.flushCards(); assert.equal(f.calls.length, count);
 });
 
+test('idle card drains skip historical files and reconciliation rediscovers pending state', async t => {
+  const f = fixture(t);
+  let time = 100000, scans = 0, reads = 0;
+  const out = new DurableOutbound(f.root, f.binding, f.request, {
+    now: () => time, resolveMessageLink: () => assert.fail('No successor links to resolve'),
+  });
+  const cardPaths = out.cardPaths.bind(out), read = out.read.bind(out);
+  out.cardPaths = () => { scans++; return cardPaths(); };
+  out.read = (...args) => { reads++; return read(...args); };
+  for(let i=0;i<40;i++){
+    const key = `closed-${i}`;
+    fs.writeFileSync(out.file('card',key),JSON.stringify({key,revision:1,sentRevision:1,final:true}));
+  }
+  await out.flushCards();
+  assert.equal(scans,1);
+  assert.equal(reads,40);
+  for(let i=0;i<5;i++){
+    await out.flushCards();
+    await out.flushSuccessorLinks();
+  }
+  assert.equal(scans,1);
+  assert.equal(reads,40);
+  assert.equal(f.calls.length,0);
+
+  const file = out.file('card','recovered');
+  fs.writeFileSync(file,JSON.stringify({key:'recovered',revision:1,text:'recovered progress'}));
+  await out.flushCards();
+  assert.equal(f.calls.length,0);
+  time += 60000;
+  await out.flushCards();
+  assert.equal(scans,2);
+  assert.deepEqual(f.calls.map(call=>call[1]),['POST','POST']);
+  assert.equal(read(file).sentRevision,1);
+});
+
+test('new progress signals the card drain only after the state is durable', async t => {
+  const f=fixture(t), wakes=[];
+  const out=new DurableOutbound(f.root,f.binding,f.request,{onCardPending:()=>{
+    wakes.push(out.read(out.file('card','turn'))?.text);
+  }});
+  out.progress('first progress','turn');
+  out.progress('first progress','turn');
+  assert.deepEqual(wakes,['first progress']);
+  await out.flushCards();
+  assert.deepEqual(f.calls.map(call=>call[1]),['POST','POST']);
+});
+
 test('unchanged answer does not resend while separate visible progress changes', async t => {
   const f = fixture(t);
   await f.update({ key: 'turn', revision: 1, text: 'fixed', presentation: presentation('one') });
   const offset = f.calls.length;
   await f.update({ revision: 2, presentation: presentation('two') });
   assert.equal(f.calls.length, offset + 1); assert.match(f.calls.at(-1)[2], /\/elements\/progress_text_0\/content$/);
+});
+
+test('failed first IM send does not acknowledge the seeded revision; retry preserves entity and latest progress',async t=>{
+  const f=fixture(t);
+  f.hook(async args=>{
+    if(args[2]==='/open-apis/im/v1/messages')throw Error('lost first send response');
+  });
+  await assert.rejects(f.update({key:'turn',revision:1,text:'first',presentation:presentation('first')}));
+  assert.equal(f.read().sentRevision,undefined);
+  assert.deepEqual(f.read().cardSeed,{revision:1,final:false});
+  f.hook(async()=>{});
+  await f.update({revision:2,text:'newer',presentation:presentation('newer')});
+  assert.deepEqual(f.calls[1],f.calls[2]);
+  assert.equal(f.calls.filter(a=>a[2]==='/open-apis/cardkit/v1/cards').length,1);
+  assert.equal(f.read().sentRevision,2);
+  assert.deepEqual(f.read().lastAppliedCard,streamCard('newer',false,presentation('newer')));
+});
+
+test('first-final creation seeds the answer but waits for the persisted message binding before exposing controls',async t=>{
+  const f=fixture(t),observations=[];
+  const p={status:'complete',actionContext:'fixture',interactions:[{tag:'button',value:{fixture:true}}]};
+  f.write({key:'turn',revision:1,final:true,text:'final seeded answer',presentation:p});
+  const params={file:f.file,s:f.read(),final:true,binding:f.binding,request:f.request,now:()=>1000};
+  await assert.rejects(updateStreamCard({...params,onMessage:async id=>{
+    assert.equal(f.read().messageId,id);
+    assert.equal(f.read().sentRevision,undefined);
+    throw Error('binding failed');
+  }}));
+  assert.deepEqual(f.calls.map(call=>call[1]),['POST','POST']);
+  const initial=JSON.parse(JSON.parse(f.calls[0].at(-1)).data);
+  assert.match(JSON.stringify(initial),/final seeded answer/);
+  assert.doesNotMatch(JSON.stringify(initial),/fixture|button/);
+  await updateStreamCard({...params,s:f.read(),onMessage:async(id,presentation)=>observations.push({id,presentation})});
+  assert.equal(observations[0].presentation.actionContext,'fixture');
+  assert.deepEqual(f.calls.map(call=>call[1]),['POST','POST','PUT']);
+  assert.match(JSON.parse(f.calls.at(-1).at(-1)).card.data,/"tag":"button"/);
+  assert.equal(f.read().cardClosed,true);
+  assert.equal(f.read().sentRevision,1);
 });
 
 for(const code of ['300309','200850'])test(`closed stream ${code} recovers the same card as a non-streaming snapshot`,async t=>{

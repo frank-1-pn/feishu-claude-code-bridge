@@ -100,7 +100,14 @@ export class DurableReplyRouter {
     this.root = path.join(root, binding.bot); this.binding = binding; this.request = request; this.now = now;
     this.uncertainWindowMs = Math.min(55 * 60 * 1000, Math.max(1, uncertainWindowMs));
     this.scope = scopeFor(binding); this.inflight = new Map();
+    this.activeStats = new Map();
+    this.statsCheckedAt = -Infinity;
     fs.mkdirSync(this.root, { recursive:true });
+  }
+  save(file,state) {
+    atomicWriteJson(file,state);
+    if(state.status==='pending'||state.status==='blocked')this.activeStats.set(file,state.status);
+    else this.activeStats.delete(file);
   }
   send({ key, route = chatReplyRoute(this.binding), msgType = 'text', content }) {
     if (typeof key !== 'string' || !key) return Promise.reject(failure('reply_key_invalid'));
@@ -131,18 +138,18 @@ export class DurableReplyRouter {
     } else {
       state = { schema:1, scope:this.scope, keyHash, payloadHash, route, msgType, content,
         uuid:digest(`native-reply:${keyHash}`).slice(0,40), status:'pending', createdAt:this.now(), attempts:0 };
-      atomicWriteJson(file,state);
+      this.save(file,state);
     }
     if (state.status === 'sent') return state.result;
     if (state.status === 'blocked') throw Object.assign(failure(state.error ?? 'reply_delivery_blocked'), { deliveryUncertain:Boolean(state.uncertain) });
     for (let step = 0; step < 3; step++) {
       if (state.uncertain && this.now() - state.uncertainSince >= this.uncertainWindowMs) {
-        state.status = 'blocked'; state.error = 'reply_delivery_uncertain_expired'; atomicWriteJson(file,state);
+        state.status = 'blocked'; state.error = 'reply_delivery_uncertain_expired'; this.save(file,state);
         throw Object.assign(failure(state.error), { deliveryUncertain:true });
       }
       const priorUncertain = Boolean(state.uncertain);
       state.uncertain = true; state.uncertainSince ??= this.now(); state.attempts++;
-      atomicWriteJson(file,state); // Persist before even the first network attempt.
+      this.save(file,state); // Persist before even the first network attempt.
       try {
         const result = await this.request(this.binding, sendArgs(state));
         if (!messageId(result?.message_id) || (result.chat_id && result.chat_id !== this.binding.chat_id))
@@ -151,7 +158,7 @@ export class DurableReplyRouter {
         state.result = { message_id:result.message_id, chat_id:this.binding.chat_id,
           ...nativeMessageContext(result), fallback:state.fallback ?? null };
         state.status = 'sent'; state.sentAt = this.now(); state.uncertain = false; delete state.error;
-        atomicWriteJson(file,state); return state.result;
+        this.save(file,state); return state.result;
       } catch (error) {
         const code = String(error?.apiCode ?? error?.code ?? 'transport_error');
         state.error = /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'request_failed';
@@ -161,11 +168,11 @@ export class DurableReplyRouter {
           state.uncertain = false; delete state.uncertainSince;
           if (state.route.mode !== 'chat' && sourceGone.has(code)) {
             state.route = { ...state.route, mode:'chat' }; state.fallback = 'source_unavailable';
-            atomicWriteJson(file,state); continue;
+            this.save(file,state); continue;
           }
           if (state.route.mode === 'thread' && threadUnsupported.has(code)) {
             state.route = { ...state.route, mode:'quote' }; state.fallback = 'thread_unsupported';
-            atomicWriteJson(file,state); continue;
+            this.save(file,state); continue;
           }
           if (code !== '230020') { state.status = 'blocked'; error.permanent = true; }
         } else if (forbidden.has(code) || ['permission','authentication'].includes(error?.type)) {
@@ -173,21 +180,27 @@ export class DurableReplyRouter {
           state.status = 'blocked'; error.permanent = true;
         }
         error.deliveryUncertain = Boolean(state.uncertain);
-        atomicWriteJson(file,state); throw error;
+        this.save(file,state); throw error;
       }
     }
     throw failure('reply_fallback_exhausted');
   }
   stats() {
-    let pending = 0, blocked = 0;
-    for (const name of fs.readdirSync(this.root).filter(name => /^send-[a-f0-9]{64}\.json$/.test(name))) {
-      try {
-        const state = JSON.parse(fs.readFileSync(path.join(this.root,name),'utf8'));
-        if (state.scope !== this.scope) continue;
-        if (state.status === 'pending') pending++;
-        if (state.status === 'blocked') blocked++;
-      } catch { blocked++; }
+    const now=this.now();
+    if(now<this.statsCheckedAt || now-this.statsCheckedAt>=60000){
+      const active=new Map();
+      for(const name of fs.readdirSync(this.root).filter(name=>/^send-[a-f0-9]{64}\.json$/.test(name))){
+        const file=path.join(this.root,name);
+        try {
+          const state=JSON.parse(fs.readFileSync(file,'utf8'));
+          if(state.scope===this.scope && ['pending','blocked'].includes(state.status))active.set(file,state.status);
+        } catch { active.set(file,'blocked'); }
+      }
+      this.activeStats=active;
+      this.statsCheckedAt=now;
     }
+    let pending = 0, blocked = 0;
+    for(const status of this.activeStats.values())if(status==='pending')pending++;else blocked++;
     return { native_reply_pending_count:pending, native_reply_blocked_count:blocked };
   }
 }

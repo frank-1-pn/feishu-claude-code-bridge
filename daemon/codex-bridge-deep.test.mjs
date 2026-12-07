@@ -85,11 +85,12 @@ test('CardKit resumes uncertain sequence before newer progress and closes before
     if(fail){fail=false;throw Error('timeout after server accepted');}return{};
   };
   let out=new DurableOutbound(root,binding,request,{now:()=>now});out.progress('first','run');await out.flushCards();
-  assert.equal(calls.length,3);assert.equal(JSON.parse(calls[2].at(-1)).sequence,1);
+  assert.equal(calls.length,2);
+  assert.equal(JSON.parse(JSON.parse(calls[0].at(-1)).data).body.elements[1].content,'first');
   now=12000;out.progress('second','run');fail=true;await out.flushCards();const failed=calls.at(-1);
   out=new DurableOutbound(root,binding,request,{now:()=>now});out.progress('third','run');now=25000;await out.flushCards();
-  assert.deepEqual(calls.at(-2),failed);assert.equal(JSON.parse(calls.at(-1).at(-1)).sequence,3);
-  await out.final('final','reply',['run']);const close=JSON.parse(calls.at(-1).at(-1));assert.equal(close.sequence,4);assert.equal(JSON.parse(close.card.data).config.streaming_mode,false);
+  assert.deepEqual(calls.at(-2),failed);assert.equal(JSON.parse(calls.at(-1).at(-1)).sequence,2);
+  await out.final('final','reply',['run']);const close=JSON.parse(calls.at(-1).at(-1));assert.equal(close.sequence,3);assert.equal(JSON.parse(close.card.data).config.streaming_mode,false);
   const n=calls.length;out.progress('late','run');await out.flushCards();await out.final('final','reply',['run']);assert.equal(calls.length,n);
 });
 
@@ -107,7 +108,9 @@ test('CardKit sequence conflict stops retries and preserves a full text final',a
     if(args[1]==='POST')return args[2].includes('cardkit')?{card_id:'123456'}:{message_id:'om_stream'};
     updates++;throw Object.assign(Error('conflict'),{apiCode:300317});
   };
-  const out=new DurableOutbound(root,binding,request);out.progress('one','run');await out.flushCards();await out.flushCards();
+  let now=1000;
+  const out=new DurableOutbound(root,binding,request,{now:()=>now});out.progress('one','run');await out.flushCards();
+  now+=11000;out.progress('two','run');await out.flushCards();await out.flushCards();
   assert.equal(updates,1);assert.equal(out.read(out.file('card','run')).blocked,true);
   await out.final('完整最终结果','reply',['run']);assert.deepEqual(text,['完整最终结果']);assert.equal(updates,1);
 });

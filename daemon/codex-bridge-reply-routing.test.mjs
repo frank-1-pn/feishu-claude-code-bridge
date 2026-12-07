@@ -157,3 +157,29 @@ test('invalid ack remains uncertain, corrupt journals fail closed, and changed b
   fs.writeFileSync(stateFile,'{'); await assert.rejects(f.make().send(f.input()),/reply_state_corrupt/);
   await assert.rejects(f.make({binding:{...f.binding,profile:'rebound'}}).send(f.input()),/reply_route_binding_mismatch/);
 });
+
+test('reply counters follow durable writes immediately and reconcile outside edits on a bounded interval',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'bridge-route-stats-'));
+  t.after(()=>{
+    const dir=path.join(root,'fixture');
+    for(const name of fs.readdirSync(dir))fs.unlinkSync(path.join(dir,name));
+    fs.rmdirSync(dir);fs.rmdirSync(root);
+  });
+  const binding={bot:'fixture',profile:'',chat_id:'oc_fixture',allowed_sender_id:'ou_fixture',codex_thread_id:'thread-fixture'};
+  let clock=1, finish, started;
+  const entered=new Promise(resolve=>{started=resolve;});
+  const reply=new DurableReplyRouter({root,binding,now:()=>clock,request:()=>new Promise(resolve=>{
+    finish=resolve;started();
+  })});
+  assert.equal(reply.stats().native_reply_pending_count,0);
+  const send=reply.send({key:'one',content:{text:'fixture'}});
+  await entered;
+  assert.equal(reply.stats().native_reply_pending_count,1);
+  finish({message_id:'om_response',chat_id:binding.chat_id});
+  await send;
+  assert.equal(reply.stats().native_reply_pending_count,0);
+  fs.writeFileSync(path.join(root,'fixture',`send-${'a'.repeat(64)}.json`),'{');
+  assert.equal(reply.stats().native_reply_blocked_count,0);
+  clock+=60000;
+  assert.equal(reply.stats().native_reply_blocked_count,1);
+});
